@@ -172,6 +172,101 @@ def test_schemas_are_wellformed():
         json.dumps(schema)
 
 
+# ---------------------------------------------------------------- attachments
+@pytest.fixture()
+def pdf(tmp_path):
+    path = tmp_path / "KYC pack.pdf"
+    path.write_bytes(b"%PDF-1.4 synthetic")
+    return path
+
+
+def test_attachments_are_recorded_with_size_and_hash(store, pdf):
+    rec = store.create(kind="email", fields=_email(attachments=[str(pdf), {"path": str(pdf), "name": "dup"}]))
+    files = rec["versions"][0]["fields"]["attachments"]
+    assert len(files) == 1  # same path once
+    assert files[0]["name"] == "KYC pack.pdf" and files[0]["size"] == pdf.stat().st_size
+    assert len(files[0]["sha256"]) == 64
+    assert store.get(rec["id"])["attachment_states"] == ["ok"]
+
+
+def test_missing_or_relative_attachment_is_refused(store, tmp_path):
+    with pytest.raises(store_mod.DraftError, match="not found"):
+        store.create(kind="email", fields=_email(attachments=[str(tmp_path / "nope.pdf")]))
+    with pytest.raises(store_mod.DraftError, match="absolute"):
+        store.create(kind="email", fields=_email(attachments=["relative.pdf"]))
+    with pytest.raises(store_mod.DraftError, match="not found"):
+        store.create(kind="email", fields=_email(attachments=[str(tmp_path)]))  # a folder is not a file
+
+
+def test_revisions_carry_replace_and_clear_attachments(store, pdf, tmp_path):
+    other = tmp_path / "id-front.jpg"
+    other.write_bytes(b"jpg")
+    rec = store.create(kind="email", fields=_email(attachments=[str(pdf)]))
+    rec = store.revise(rec["id"], fields={"body": "New text"})
+    assert [a["name"] for a in rec["versions"][-1]["fields"]["attachments"]] == ["KYC pack.pdf"]
+    rec = store.revise(rec["id"], fields={"attachments": [str(pdf), str(other)]})
+    assert len(rec["versions"][-1]["fields"]["attachments"]) == 2
+    rec = store.revise(rec["id"], fields={"attachments": []})
+    assert rec["versions"][-1]["fields"]["attachments"] == []
+    with pytest.raises(store_mod.DraftError, match="identical"):
+        store.revise(rec["id"], fields={"attachments": []})
+
+
+def test_user_edits_cannot_change_files_and_survive_a_moved_file(store, pdf, tmp_path):
+    rec = store.create(kind="email", fields=_email(attachments=[str(pdf)]))
+    pdf.rename(tmp_path / "moved.pdf")
+    rec = store.revise(rec["id"], fields={"body": "Edited", "attachments": []}, author="user", card=1, base_version=1)
+    assert [a["name"] for a in rec["versions"][-1]["fields"]["attachments"]] == ["KYC pack.pdf"]
+    assert store.get(rec["id"])["attachment_states"] == ["missing"]
+
+
+def test_drafts_from_before_attachments_still_revise(store):
+    rec = store.create(kind="email", fields=_email())
+    with closing_conn(store) as conn:  # simulate a version stored by 0.1.0, without the key
+        conn.execute("UPDATE versions SET fields = ? WHERE draft_id = ?", (json.dumps({**_email(), "from": "", "cc": [], "bcc": [], "to": ["Sarah Chen <sarah@example.com>"]}), rec["id"]))
+        conn.commit()
+    with pytest.raises(store_mod.DraftError, match="identical"):
+        store.revise(rec["id"], fields={})
+    rec = store.revise(rec["id"], fields={"body": "Hi"}, author="user", card=1, base_version=1)
+    assert rec["versions"][-1]["fields"]["attachments"] == []
+
+
+def closing_conn(store):
+    from contextlib import closing
+
+    return closing(store._connect())
+
+
+def test_read_flags_changed_files_and_tools_warn(handlers, pdf):
+    draft, read, _ = handlers
+    out = json.loads(draft({"to": "a@x.com", "subject": "KYC", "body": "Please find attached the pack."}))
+    assert any("mentions an attachment" in w for w in out["warnings"])
+    out = json.loads(draft({"draft_id": out["draft_id"], "attachments": [str(pdf)], "change_note": "attach"}))
+    assert "warnings" not in out and "Attachments: KYC pack.pdf" in out["text_fallback"]
+    got = json.loads(read({"draft_id": out["draft_id"]}))
+    assert got["attachments_ready"] is True and got["attachments"][0]["state"] == "ok"
+    pdf.write_bytes(b"%PDF-1.4 a different file")
+    got = json.loads(read({"draft_id": out["draft_id"]}))
+    assert got["attachments_ready"] is False and "Don't send" in got["attachments_note"]
+
+
+def test_touched_but_identical_file_is_still_ok(store, pdf):
+    import os
+
+    rec = store.create(kind="email", fields=_email(attachments=[str(pdf)]))
+    os.utime(pdf, (1, 1))
+    att = rec["versions"][0]["fields"]["attachments"][0]
+    assert store_mod.attachment_state(att) == "changed"
+    assert store_mod.attachment_state(att, deep=True) == "ok"
+
+
+def test_attachment_word_heuristic():
+    assert store_mod.mentions_attachment("Please find attached the KYC pack")
+    assert store_mod.mentions_attachment("Во вложении паспорт")
+    assert store_mod.mentions_attachment("Adjunto el contrato")
+    assert not store_mod.mentions_attachment("I am attentive to details")
+
+
 # ---------------------------------------------------------------- routes
 def test_routes_with_fastapi(store, monkeypatch):
     fastapi = pytest.importorskip("fastapi")
@@ -199,3 +294,6 @@ def test_routes_with_fastapi(store, monkeypatch):
     assert client.post(f"{base}/approve", json={"version": 2}).json()["status"] == "approved"
     assert client.post(f"{base}/state", json={"status": "sent"}).status_code == 400
     assert client.post(f"{base}/state", json={"status": "draft"}).json()["approved_version"] is None
+    assert client.get(base).json()["attachment_states"] == []
+    smuggled = client.post(f"{base}/edit", json={"base_version": 2, "card": 1, "fields": {"body": "x", "attachments": ["/etc/hosts"]}}).json()
+    assert smuggled["versions"][-1]["fields"]["attachments"] == []  # the card can't attach files

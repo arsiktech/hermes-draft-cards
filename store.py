@@ -12,7 +12,9 @@ Everything here is plain stdlib and returns plain dicts, so the tool handlers
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -33,6 +35,10 @@ FIELD_LIMITS = {"subject": 300, "body": 20_000, "from": 320, "platform": 40, "no
 MAX_RECIPIENTS = 50
 MAX_RECIPIENT_LEN = 320
 MAX_VERSIONS = 60
+MAX_ATTACHMENTS = 20
+# Most mail providers refuse a message above about 25 MB once encoded; the card warns past this.
+MAIL_SIZE_WARNING = 25 * 1024 * 1024
+_ATTACH_WORDS = re.compile(r"(?i)\b(attach\w*|enclos\w*|adjunt\w*)|прилага\w*|приложен\w*|вложени\w*")
 
 _ID_RE = re.compile(r"^d_[0-9a-f]{8}$")
 _SCHEMA = """
@@ -139,8 +145,12 @@ class DraftStore:
 
     # ------------------------------------------------------------------ public API
     def get(self, draft_id: str) -> dict:
+        """The draft, plus a quick on-disk check of the latest version's attachments."""
         with closing(self._db()) as conn:
-            return self._record(conn, draft_id)
+            record = self._record(conn, draft_id)
+        latest = record["versions"][-1]["fields"] if record["versions"] else {}
+        record["attachment_states"] = [attachment_state(a) for a in latest.get("attachments") or []]
+        return record
 
     def create(self, *, kind: str, fields: dict, platform: str = "", session_id: str = "", note: str = "") -> dict:
         kind = kind if kind in KINDS else "email"
@@ -189,11 +199,15 @@ class DraftStore:
             else:
                 author = "agent"
                 target_card = max(v["card"] for v in versions) + 1
-            merged = {**latest["fields"], **{k: v for k, v in (fields or {}).items() if v is not None}}
-            clean = normalize_fields(merged, row["kind"])
+            given = {k: v for k, v in (fields or {}).items() if v is not None}
+            if author == "user":
+                given.pop("attachments", None)  # files are the agent's to change; the card only shows them
+            merged = {**latest["fields"], **given}
+            # Re-check files only when new ones were given; carried-over files keep their recorded identity.
+            clean = normalize_fields(merged, row["kind"], check_files="attachments" in given)
             if not clean["body"].strip():
                 raise DraftError("body can't be empty")
-            if clean == latest["fields"]:
+            if clean == {"attachments": [], **latest["fields"]}:
                 if author == "user":
                     return self._record(conn, draft_id)  # nothing changed: no new version, no error
                 raise DraftError("That revision is identical to the current version.", 409)
@@ -320,7 +334,100 @@ def _split_outside_quotes(text: str) -> list[str]:
     return parts
 
 
-def normalize_fields(fields: dict, kind: str) -> dict:
+def _sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _attachment(item: Any) -> dict:
+    """Record a local file as it is now: where it is, what to call it, its size and content hash."""
+    if isinstance(item, dict):
+        raw_path, name = item.get("path"), item.get("name")
+    else:
+        raw_path, name = item, None
+    path = os.path.expanduser(str(raw_path or "").strip())
+    if not path:
+        raise DraftError("Each attachment needs a file path.")
+    if not os.path.isabs(path):
+        raise DraftError(f"Attachment paths must be absolute: {path}")
+    if not os.path.isfile(path):
+        raise DraftError(f"Attachment not found: {path}")
+    stat = os.stat(path)
+    return {
+        "path": path,
+        "name": _clip(name or os.path.basename(path), "subject").strip() or os.path.basename(path),
+        "size": stat.st_size,
+        "mtime": stat.st_mtime,
+        "sha256": _sha256(path),
+    }
+
+
+def normalize_attachments(value: Any, check_files: bool = True) -> list[dict]:
+    """Accept paths or {path, name} dicts. With check_files, every file must exist now."""
+    if value is None:
+        return []
+    items = value if isinstance(value, (list, tuple)) else [value]
+    if len(items) > MAX_ATTACHMENTS:
+        raise DraftError(f"A draft carries at most {MAX_ATTACHMENTS} attachments.")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        if check_files:
+            att = _attachment(item)
+        elif isinstance(item, dict) and item.get("path"):
+            att = {k: item.get(k) for k in ("path", "name", "size", "mtime", "sha256")}
+        else:
+            continue
+        if att["path"] in seen:
+            continue
+        seen.add(att["path"])
+        out.append(att)
+    return out
+
+
+def attachment_state(att: dict, deep: bool = False) -> str:
+    """'ok', 'changed' (the file differs from what was drafted) or 'missing'.
+
+    The quick check compares size and modification time; ``deep`` also compares
+    the content hash, so a file that was only touched still counts as ok.
+    """
+    path = att.get("path") or ""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return "missing"
+    if not os.path.isfile(path):
+        return "missing"
+    if stat.st_size == att.get("size") and stat.st_mtime == att.get("mtime"):
+        return "ok"
+    if deep and stat.st_size == att.get("size"):
+        try:
+            return "ok" if _sha256(path) == att.get("sha256") else "changed"
+        except OSError:
+            return "missing"
+    return "changed"
+
+
+def mentions_attachment(body: str) -> bool:
+    return bool(_ATTACH_WORDS.search(body or ""))
+
+
+def human_size(size: Any) -> str:
+    try:
+        n = float(size)
+    except (TypeError, ValueError):
+        return ""
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{int(n)} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def normalize_fields(fields: dict, kind: str, check_files: bool = True) -> dict:
     fields = fields or {}
     clean = {
         "from": _clip(fields.get("from", ""), "from").strip(),
@@ -329,6 +436,7 @@ def normalize_fields(fields: dict, kind: str) -> dict:
         "bcc": split_recipients(fields.get("bcc")) if kind == "email" else [],
         "subject": " ".join(_clip(fields.get("subject", ""), "subject").split()) if kind == "email" else "",
         "body": _clip(fields.get("body", ""), "body").strip("\n"),
+        "attachments": normalize_attachments(fields.get("attachments"), check_files=check_files),
     }
     return clean
 
@@ -353,6 +461,9 @@ def plain_text(record: dict, version: Optional[dict] = None) -> str:
         lines.append(f"Cc: {', '.join(f['cc'])}")
     if f.get("bcc"):
         lines.append(f"Bcc: {', '.join(f['bcc'])}")
+    if f.get("attachments"):
+        files = ", ".join(f"{a['name']} ({human_size(a.get('size'))})" for a in f["attachments"])
+        lines.append(f"Attachments: {files}")
     lines.append("")
     lines.append(f.get("body", ""))
     return "\n".join(lines)
