@@ -29,11 +29,28 @@ let CTX = null
 
 // ─────────────────────────────────────────────────────────────── data
 
-const draftKey = id => [PLUGIN_ID, 'draft', id]
+const draftKey = (id, route) => [PLUGIN_ID, 'draft', id, route?.connectionId ?? null, route?.profile ?? null]
+const routeMessage = 'Focus this draft’s chat on its gateway to load the card.'
 
-function rest(path, opts) {
-  if (!CTX) return Promise.reject(new Error('Draft Cards is not loaded'))
-  return CTX.rest(path, opts)
+function routeForChat(sessionId, owner, storedId, runtimeId, connectionId) {
+  if (!sessionId || (sessionId !== storedId && sessionId !== runtimeId)) return null
+  if (!owner?.connectionId || owner.connectionId !== connectionId || !/^[a-z0-9][a-z0-9_-]*$/i.test(owner.profile ?? '')) return null
+  return { sessionId, connectionId, profile: owner.profile }
+}
+
+function routeStillCurrent(route) {
+  if (!route) return true // Older SDKs only offered the ambient route.
+  const state = host.state
+  const current = routeForChat(route.sessionId, state.focusedSessionOwner.get(), state.focusedStoredSessionId.get(), state.focusedSessionId.get(), state.connectionId.get())
+  return current?.connectionId === route.connectionId && current.profile === route.profile
+}
+
+async function rest(path, opts, route) {
+  if (!CTX) throw new Error('Draft Cards is not loaded')
+  if (!routeStillCurrent(route)) throw new Error(routeMessage)
+  // The REST bridge honors an explicit profile query on the current gateway.
+  // It cannot select a different gateway, so never infer one from a profile name.
+  return CTX.rest(route ? `${path}?profile=${encodeURIComponent(route.profile)}` : path, opts)
 }
 
 function errorText(error) {
@@ -47,11 +64,11 @@ function isMissing(error) {
   return /\b(404|not found|no draft)\b/i.test(String(error?.message || ''))
 }
 
-function useDraft(id) {
+function useDraft(id, route, legacy) {
   return useQuery({
-    queryKey: draftKey(id),
-    queryFn: () => rest(`/drafts/${id}`),
-    enabled: ID_RE.test(id),
+    queryKey: draftKey(id, route),
+    queryFn: () => rest(`/drafts/${id}`, undefined, route),
+    enabled: ID_RE.test(id) && (legacy || !!route),
     staleTime: 4_000,
     refetchOnWindowFocus: true,
     retry: (count, error) => count < 2 && !isMissing(error),
@@ -65,8 +82,8 @@ function useDraft(id) {
   })
 }
 
-function publish(record) {
-  if (record?.id) queryClient.setQueryData(draftKey(record.id), record)
+function publish(record, route) {
+  if (record?.id) queryClient.setQueryData(draftKey(record.id, route), record)
   return record
 }
 
@@ -557,11 +574,22 @@ function Editor({ record, fields, onCancel, onSave, saving, error }) {
 
 // ─────────────────────────────────────────────────────────────── the card
 
-function DraftCard({ attrs, streaming }) {
+function ScopedDraftCard(props) {
+  const state = host.state
+  const owner = sdk.useValue(state.focusedSessionOwner)
+  const storedId = sdk.useValue(state.focusedStoredSessionId)
+  const runtimeId = sdk.useValue(state.focusedSessionId)
+  const connectionId = sdk.useValue(state.connectionId)
+  const route = routeForChat(props.sessionId, owner, storedId, runtimeId, connectionId)
+  if (!route) return h(Notice, { icon: 'AlertCircle' }, routeMessage)
+  return h(DraftCard, { ...props, route })
+}
+
+function DraftCard({ attrs, streaming, route, legacy = false }) {
   const id = String(attrs?.id || '')
   const cardNo = Number.parseInt(String(attrs?.v || '1'), 10)
   const valid = ID_RE.test(id) && Number.isInteger(cardNo) && cardNo > 0 && cardNo < 1000
-  const query = useDraft(valid ? id : '')
+  const query = useDraft(valid ? id : '', route, legacy)
 
   if (!valid) return h(Notice, { icon: 'AlertCircle' }, 'This draft card link is malformed.')
   if (query.isPending) return h(Skeleton)
@@ -577,10 +605,10 @@ function DraftCard({ attrs, streaming }) {
   const record = query.data
   const mine = record.versions.filter(v => v.card === cardNo)
   if (!mine.length) return h(Notice, { icon: 'AlertCircle' }, 'This version of the draft no longer exists.')
-  return h(CardBody, { record, cardNo, version: mine[mine.length - 1], streaming })
+  return h(CardBody, { record, cardNo, version: mine[mine.length - 1], streaming, route })
 }
 
-function CardBody({ record, cardNo, version }) {
+function CardBody({ record, cardNo, version, route }) {
   const latest = record.versions[record.versions.length - 1]
   const isCurrent = version.v === latest.v
   const superseded = record.latest_card > cardNo && !isCurrent
@@ -648,23 +676,20 @@ function CardBody({ record, cardNo, version }) {
 
   const tellAgent = useCallback(
     async text => {
+      if (!routeStillCurrent(route)) throw new Error('Return to this draft’s chat before handing it to Hermes.')
       const sid = record.session_id || null
-      if (sid && host.composer?.submit?.(sid, text)) return true
-      // No visible composer for that chat: stage the message instead of guessing a target.
-      const staged = await host.composer?.insertText?.(null, text, { mode: 'block' })
-      host.notify({
-        kind: staged ? 'info' : 'error',
-        message: staged ? 'Press Enter to hand the approval to Hermes' : 'Open the chat this draft came from to send it'
-      })
+      if (sid && (await host.composer?.submit?.(sid, text))) return true
+      // Never stage an approval in whichever composer happens to have focus.
+      host.notify({ kind: 'error', message: 'Open the chat this draft came from to send it' })
       return false
     },
-    [record.session_id]
+    [record.session_id, route]
   )
 
   const send = () =>
     run('send', async () => {
       haptic('submit')
-      const next = publish(await rest(`/drafts/${record.id}/approve`, { method: 'POST', body: { version: version.v } }))
+      const next = publish(await rest(`/drafts/${record.id}/approve`, { method: 'POST', body: { version: version.v } }, route), route)
       await tellAgent(approvalPrompt(next, version))
     })
 
@@ -672,7 +697,7 @@ function CardBody({ record, cardNo, version }) {
 
   const setState = status =>
     run('state', async () => {
-      publish(await rest(`/drafts/${record.id}/state`, { method: 'POST', body: { status } }))
+      publish(await rest(`/drafts/${record.id}/state`, { method: 'POST', body: { status } }, route), route)
     })
 
   const saveEdits = changed =>
@@ -681,7 +706,8 @@ function CardBody({ record, cardNo, version }) {
         await rest(`/drafts/${record.id}/edit`, {
           method: 'POST',
           body: { base_version: latest.v, card: cardNo, fields: changed }
-        })
+        }, route),
+        route
       )
       if (next) setEditing(false)
     })
@@ -1059,15 +1085,17 @@ export default {
 
     ctx.onEvent(`plugin.${PLUGIN_ID}.draft.updated`, event => {
       const id = event?.payload?.id
-      if (typeof id === 'string' && ID_RE.test(id)) queryClient.invalidateQueries({ queryKey: draftKey(id) })
+      if (typeof id === 'string' && ID_RE.test(id)) queryClient.invalidateQueries({ queryKey: [PLUGIN_ID, 'draft', id] })
     })
 
+    const state = host.state
+    const scoped = typeof sdk.useValue === 'function' && state?.focusedSessionOwner && state?.focusedStoredSessionId && state?.focusedSessionId && state?.connectionId
     ctx.register({
       id: 'draft-card',
       area: TRANSCRIPT_DIRECTIVE_AREA,
       data: {
         name: 'draft-card',
-        render: ({ attrs, streaming }) => h(DraftCard, { attrs, streaming })
+        render: props => scoped ? h(ScopedDraftCard, props) : h(DraftCard, { ...props, legacy: true })
       }
     })
   }
