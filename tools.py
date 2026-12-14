@@ -6,7 +6,15 @@ import json
 import logging
 from typing import Any
 
-from .store import DraftError, DraftStore, directive, plain_text
+from .store import (
+    MAIL_SIZE_WARNING,
+    DraftError,
+    DraftStore,
+    directive,
+    human_size,
+    mentions_attachment,
+    plain_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +50,15 @@ DRAFT_CARD = {
             "bcc": _RECIPIENTS,
             "subject": {"type": "string", "description": "Email subject. Ignored for messages."},
             "body": {"type": "string", "description": "The full message text in plain text, with blank lines between paragraphs. Required for a new draft."},
+            "attachments": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Absolute local paths to existing files. The card shows the actual filenames. "
+                    "Limit: 20 files, 100 MiB combined. Omit to keep the current files, pass the full "
+                    "new list to change them, or [] to remove all. An identical revision is rejected."
+                ),
+            },
             "change_note": {"type": "string", "description": "Revision only: a few words on what changed, e.g. 'shorter, warmer close'."},
         },
         "required": [],
@@ -115,11 +132,22 @@ def _summary(record: dict) -> dict:
     }
 
 
+def _warnings(fields: dict) -> list[str]:
+    out = []
+    files = fields.get("attachments") or []
+    if not files and mentions_attachment(fields.get("body", "")):
+        out.append("The text mentions an attachment but none is attached. Pass `attachments` or reword the text.")
+    total = sum(int(a.get("size") or 0) for a in files)
+    if total > MAIL_SIZE_WARNING:
+        out.append(f"Attachments total {human_size(total)}; most mail servers refuse messages over about 25 MB.")
+    return out
+
+
 def make_handlers(store_factory=DraftStore):
     def draft_card(args: dict, session_id: str = "", **_: Any) -> str:
         try:
             store = store_factory()
-            fields = {k: args.get(k) for k in ("from", "to", "cc", "bcc", "subject", "body")}
+            fields = {k: args.get(k) for k in ("from", "to", "cc", "bcc", "subject", "body", "attachments")}
             draft_id = (args.get("draft_id") or "").strip()
             if draft_id:
                 record = store.revise(
@@ -139,8 +167,10 @@ def make_handlers(store_factory=DraftStore):
                 store.prune()
             latest = record["versions"][-1]
             _notify(record["id"])
+            warnings = _warnings(latest["fields"])
             return _ok({
                 **_summary(record),
+                **({"warnings": warnings} if warnings else {}),
                 "card": directive(record["id"], latest["card"]),
                 "text_fallback": plain_text(record, latest),
                 "next": (
@@ -157,12 +187,26 @@ def make_handlers(store_factory=DraftStore):
 
     def draft_card_read(args: dict, **_: Any) -> str:
         try:
-            record = store_factory().get((args.get("draft_id") or "").strip())
+            record = store_factory().get((args.get("draft_id") or "").strip(), deep=True)
             summary = _summary(record)
             summary["text"] = plain_text(record)
             summary["history"] = [
                 {"v": v["v"], "author": v["author"], "note": v["note"]} for v in record["versions"]
             ]
+            files = summary["fields"].get("attachments") or []
+            if files:
+                states = record["attachment_states"]
+                summary["attachments"] = [
+                    {"path": a["path"], "name": a["name"], "size": a.get("size"), "state": s} for a, s in zip(files, states)
+                ]
+                bad = [a["name"] for a, s in zip(files, states) if s != "ok"]
+                summary["attachments_ready"] = not bad
+                summary["attachments_note"] = (
+                    f"Don't send: these files changed or are gone since the user saw the card: {', '.join(bad)}. "
+                    "Tell the user, then revise the draft with the current files."
+                    if bad
+                    else "Attach exactly these files, by path, when you send (for example gog gmail send --attach <path>)."
+                )
             return _ok(summary)
         except DraftError as exc:
             return _err(str(exc))

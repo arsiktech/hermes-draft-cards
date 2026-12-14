@@ -14,7 +14,10 @@ the words that changed; the user can edit inline; and nothing is sent until they
 
 1. **Draft.** Call `draft_card` with `kind`, `to`, optional `cc`/`bcc`, `subject` and the full
    plain-text `body`. Add `platform` (`Gmail`, `Slack`, `Telegram`, …) when you know where it
-   goes, and `from` when you know the sending account.
+   goes, and `from` when you know the sending account. Pass every file you will send in
+   `attachments` (absolute paths); the card lists them so the user approves the files too.
+   If the text says "attached" but you pass no files, the tool returns a warning: fix one or
+   the other.
 2. **Show it.**
    - Desktop app: write one short line, then the returned `card` line alone on its own line.
      Don't paste the draft text as well; the card shows it.
@@ -30,11 +33,16 @@ the words that changed; the user can edit inline; and nothing is sent until they
       matches the latest version. The user may have edited the draft in the card, so always
       send the text `draft_card_read` returns, word for word.
    2. Send it with whatever email or messaging tool you have (Gmail, Apple Mail, himalaya,
-      Slack, AgentMail, …). If you have none, say so plainly.
+      Slack, AgentMail, …), attaching exactly the files `draft_card_read` lists, by path
+      (for example `gog gmail send --attach <path>`). If `attachments_ready` is false, a file
+      changed or disappeared after the user saw the card: don't send; tell the user and revise.
+      If you have no tool that can send, say so plainly.
    3. Call `draft_card_status` with `sent` and a short `detail` (`via Gmail`), or `failed`
       with the reason. The card updates in place.
-5. **Save instead of send.** "Save draft d_… to my drafts" means save it in the user's mail
-   drafts folder, then `draft_card_status` with `saved`. Never send in that case.
+5. **Save instead of send.** Read the latest version with `draft_card_read` first. If
+   `attachments_ready` is false, stop and ask for a revision. Otherwise save the exact text
+   and files to the user's mail drafts folder, then call `draft_card_status` with `saved`.
+   Never send in that case.
 
 ## Rules
 

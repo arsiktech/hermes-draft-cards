@@ -22,6 +22,10 @@ which words changed**. Edit it yourself right in the card. Nothing is sent until
 - **Approval first.** Send records your approval of that exact version, then hands it to
   Hermes to send with whatever mail or messaging tool you already use. The card follows it
   through: Approved → Sent via Gmail · 2:14 PM, or Couldn't send, with Try again.
+- **Attachments you can see.** Files the agent will send appear as chips under the body,
+  with their size. Click one to open it; Option-click shows it in Finder. A newly added file
+  is highlighted like changed words, and a file that changed or disappeared after drafting is
+  flagged before anything is sent.
 - **Works without any mail setup.** Copy text, or Open in Mail (a `mailto:` link to your
   default mail app).
 - Light and dark themes, every Hermes skin, reduced motion, narrow panes.
@@ -75,6 +79,13 @@ plain-text version of the draft, and the agent shows that instead.
 - **No credentials.** The plugin reads no tokens, keys or mail accounts.
 - **Local storage.** Drafts (recipients, subject, body, versions) are stored in this
   profile's `plugin-data/draft-cards/drafts.db`. The 500 most recent drafts are kept.
+- **Attachments stay local until you ask the agent to send or save.** The plugin accepts
+  up to 20 local file paths (100 MiB combined) and shows the actual filenames, not aliases.
+  It stores each path, filename, size, modification time and SHA-256 hash, never the contents.
+  The card checks file metadata and compares hashes if the timestamp changes. Approval and
+  `draft_card_read` check the contents even when timestamps match. A missing or changed file
+  blocks approval. Only a click asks the system to open or reveal a file. The agent's mail
+  tool, not this plugin, handles the actual upload.
 - **No shell commands, no background processes, no telemetry.**
 - The desktop half adds one stylesheet for the card and is removed cleanly when you disable
   the plugin.
@@ -83,6 +94,7 @@ plain-text version of the draft, and the agent shows that instead.
 
 ```bash
 python -m pytest -c tests/pytest.ini     # store, tools and backend routes
+node --experimental-vm-modules --test tests/*.test.mjs  # desktop behavior
 hermes plugins validate .                # the catalog's admission checks
 ```
 

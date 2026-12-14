@@ -241,7 +241,64 @@ function diffList(before = [], after = []) {
   ]
 }
 
+// Equal bytes at different paths are separate attachments. A replacement is a change too.
+const fileKey = file => JSON.stringify([file.path, file.sha256])
+
+// A desktop can reload before its backend. Never display or approve a legacy alias.
+function fileName(file) {
+  const path = String(file.path || '')
+  const separator = /^[A-Za-z]:\\|^\\\\/.test(path) ? /[\\/]/ : '/'
+  return path.split(separator).pop().replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, '�')
+}
+
+function fileState(record, file, index) {
+  if (!fileName(file) || fileName(file) !== file.name) return 'changed'
+  return record.attachment_states?.[index] || 'unchecked'
+}
+
+function diffFiles(before = [], after = []) {
+  const prev = new Set(before.map(fileKey))
+  const next = new Set(after.map(fileKey))
+  return [
+    ...after.map(f => ({ f, t: prev.has(fileKey(f)) ? 'eq' : 'add' })),
+    ...before.filter(f => !next.has(fileKey(f))).map(f => ({ f, t: 'del' }))
+  ]
+}
+
 // ─────────────────────────────────────────────────────────────── formatting
+
+function sizeLabel(bytes) {
+  const n = Number(bytes)
+  if (!Number.isFinite(n) || n < 0) return ''
+  if (n < 1024) return `${n} B`
+  const units = ['KB', 'MB', 'GB']
+  let v = n / 1024
+  let u = 0
+  while (v >= 1024 && u < units.length - 1) {
+    v /= 1024
+    u++
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[u]}`
+}
+
+function splitName(name) {
+  const text = String(name || '')
+  const dot = text.lastIndexOf('.')
+  // Keep the extension visible when a long name truncates: "Passport scan – no….pdf".
+  return dot > 0 && text.length - dot <= 6 ? [text.slice(0, dot), text.slice(dot)] : [text, '']
+}
+
+function fileIcon(name) {
+  const ext = splitName(name)[1].toLowerCase()
+  // Names from the desktop's own icon set (src/lib/icons.ts); a missing name renders nothing.
+  if (['.png', '.jpg', '.jpeg', '.gif', '.heic', '.webp', '.svg'].includes(ext)) return 'FileImage'
+  if (['.zip', '.gz', '.tar', '.7z', '.rar'].includes(ext)) return 'Archive'
+  return 'FileText'
+}
+
+function fileUrl(path) {
+  return `file://${String(path).split('/').map(encodeURIComponent).join('/')}`
+}
 
 function parseAddress(raw) {
   const text = String(raw || '').trim()
@@ -275,6 +332,7 @@ function plainText(record, fields) {
   if (fields.subject) lines.push(`Subject: ${fields.subject}`)
   if (fields.to?.length) lines.push(`To: ${fields.to.join(', ')}`)
   if (fields.cc?.length) lines.push(`Cc: ${fields.cc.join(', ')}`)
+  if (fields.attachments?.length) lines.push(`Attachments: ${fields.attachments.map(fileName).join(', ')}`)
   if (lines.length) lines.push('')
   lines.push(fields.body || '')
   return lines.join('\n')
@@ -296,7 +354,9 @@ function approvalPrompt(record, version) {
   const to = (f.to || []).map(addressOnly).join(', ')
   const what = f.subject ? `"${f.subject}"` : 'the message'
   const target = to ? ` to ${to}` : ''
-  return `Approved: send ${what}${target}. (Draft ${record.id}, version ${version.v}, approved on the draft card.)`
+  const count = f.attachments?.length || 0
+  const files = count ? ` with ${count} ${count === 1 ? 'attachment' : 'attachments'}` : ''
+  return `Approved: send ${what}${target}${files}. (Draft ${record.id}, version ${version.v}, approved on the draft card.)`
 }
 
 function savePrompt(record, version) {
@@ -367,6 +427,57 @@ function RecipientRow({ label, items, showRemoved }) {
           h(Recipient, { value: item.s, t: item.t })
         )
       )
+    )
+  )
+}
+
+const STATE_TEXT = { missing: 'Missing', changed: 'Changed since drafted', unchecked: 'Not checked' }
+
+function Attachment({ file, t, state }) {
+  const name = fileName(file)
+  const [base, ext] = splitName(name)
+  const problem = STATE_TEXT[state]
+  const open = async event => {
+    const reveal = event.altKey
+    const ok = await (reveal
+      ? CTX?.os?.revealPath?.(file.path)
+      : CTX?.os?.openExternal?.(fileUrl(file.path))) ?? false
+    if (!ok) host.notify({ kind: 'error', message: reveal ? 'Couldn’t show this file in Finder' : 'Couldn’t open this file here' })
+  }
+  const Tag = t === 'del' ? 'del' : 'button'
+  return h(
+    Tag,
+    {
+      type: t === 'del' ? undefined : 'button',
+      className: cx('hdc-file', t === 'add' && 'hdc-file-add', t === 'del' && 'hdc-file-del', 'hdc-press'),
+      'data-state': problem ? state : undefined,
+      onClick: t === 'del' ? undefined : open,
+      title: t === 'del' ? `Removed: ${name}` : `${file.path}\nClick to open. Option-click to show in Finder.`
+    },
+    h(Icon, { name: problem ? 'AlertCircle' : fileIcon(name), className: 'hdc-file-icon' }),
+    h('span', { className: 'hdc-file-name' }, h('span', { className: 'hdc-file-base' }, base), ext),
+    h('span', { className: 'hdc-file-meta' }, problem || sizeLabel(file.size))
+  )
+}
+
+function AttachmentList({ items, states, showRemoved }) {
+  const visible = items.filter(item => showRemoved || item.t !== 'del')
+  if (!visible.length) return null
+  const live = items.filter(item => item.t !== 'del')
+  const total = live.reduce((sum, item) => sum + (Number(item.f.size) || 0), 0)
+  return h(
+    'div',
+    { className: 'hdc-files', role: 'group', 'aria-label': `${live.length} ${live.length === 1 ? 'attachment' : 'attachments'}` },
+    h(
+      'div',
+      { className: 'hdc-files-head' },
+      h('span', null, `${live.length} ${live.length === 1 ? 'attachment' : 'attachments'}${live.length > 1 ? ` · ${sizeLabel(total)}` : ''}`),
+      total > 25 * 1024 * 1024 ? h('span', { className: 'hdc-files-warn' }, 'Too large for most mail') : null
+    ),
+    h(
+      'div',
+      { className: 'hdc-files-list' },
+      visible.map((item, k) => h(Attachment, { key: `${fileKey(item.f)}-${item.t}-${k}`, file: item.f, t: item.t, state: item.t === 'del' ? null : states[fileKey(item.f)] }))
     )
   )
 }
@@ -604,10 +715,11 @@ function CardBody({ record, cardNo, version }) {
     const to = diffList(previous.fields.to, fields.to)
     const cc = diffList(previous.fields.cc, fields.cc)
     const bcc = diffList(previous.fields.bcc, fields.bcc)
-    const listChanges = [...to, ...cc, ...bcc].filter(x => x.t !== 'eq').length
+    const files = diffFiles(previous.fields.attachments, fields.attachments)
+    const listChanges = [...to, ...cc, ...bcc, ...files].filter(x => x.t !== 'eq').length
     const changes = countChanges(body) + countChanges(subject) + listChanges
-    const removed = [body, subject].some(ops => ops.some(o => o.t === 'del')) || [...to, ...cc, ...bcc].some(x => x.t === 'del')
-    return { body, subject, to, cc, bcc, changes, removed }
+    const removed = [body, subject].some(ops => ops.some(o => o.t === 'del')) || [...to, ...cc, ...bcc, ...files].some(x => x.t === 'del')
+    return { body, subject, to, cc, bcc, files, changes, removed }
   }, [previous, fields])
 
   const status = isCurrent ? record.status : 'superseded'
@@ -715,7 +827,8 @@ function CardBody({ record, cardNo, version }) {
   )
 
   if (collapsed) {
-    const summary = fields.subject || (fields.body || '').split('\n')[0]
+    const count = fields.attachments?.length || 0
+    const summary = (fields.subject || (fields.body || '').split('\n')[0]) + (count ? ` · ${count} ${count === 1 ? 'file' : 'files'}` : '')
     return h(
       'div',
       { className: 'hdc-card hdc-collapsed', 'data-status': status },
@@ -772,10 +885,13 @@ function CardBody({ record, cardNo, version }) {
   } else {
     const failed = status === 'failed'
     const discarded = status === 'discarded'
+    const filesBlocked = (fields.attachments || []).some((file, i) => fileState(record, file, i) !== 'ok')
     const menu = [
       { label: 'Copy text', icon: 'Copy', onSelect: copy },
-      isEmail ? { label: 'Open in Mail', icon: 'ExternalLink', onSelect: openInMail } : null,
-      isEmail ? { label: 'Save to drafts', icon: 'Mail', onSelect: saveToDrafts, disabled: !!busy } : null,
+      isEmail
+        ? { label: fields.attachments?.length ? 'Open in Mail, without files' : 'Open in Mail', icon: 'ExternalLink', onSelect: openInMail }
+        : null,
+      isEmail ? { label: 'Save to drafts', icon: 'Mail', onSelect: saveToDrafts, disabled: !!busy || filesBlocked } : null,
       'sep',
       discarded
         ? { label: 'Restore draft', icon: 'CornerDownLeft', onSelect: () => setState('draft') }
@@ -788,7 +904,9 @@ function CardBody({ record, cardNo, version }) {
         ? h(StatusLine, { tone: 'danger', icon: 'AlertCircle' }, record.status_detail ? `Couldn’t send: ${record.status_detail}` : 'Couldn’t send')
         : discarded
           ? h(StatusLine, { tone: 'muted' }, 'Discarded')
-          : h(StatusLine, { tone: 'pending' }, 'Needs your approval'),
+          : filesBlocked
+            ? h(StatusLine, { tone: 'danger', icon: 'AlertCircle' }, 'Check attachments')
+            : h(StatusLine, { tone: 'pending' }, 'Needs your approval'),
       h(
         'div',
         { className: 'hdc-actions' },
@@ -796,7 +914,7 @@ function CardBody({ record, cardNo, version }) {
         h(ActionButton, { variant: 'ghost', onClick: () => setEditing(true), disabled: !!busy || discarded }, h(Icon, { name: 'Pencil' }), 'Edit'),
         h(
           ActionButton,
-          { className: 'hdc-send', onClick: send, disabled: !!busy || discarded, 'data-busy': busy === 'send' || undefined },
+          { className: 'hdc-send', onClick: send, disabled: !!busy || discarded || filesBlocked, 'data-busy': busy === 'send' || undefined },
           h('span', { className: 'hdc-send-label' }, failed ? 'Try again' : 'Send', h(Icon, { name: 'Send', size: 12 })),
           h('span', { className: 'hdc-send-spinner', 'aria-hidden': true }, h(Icon, { name: 'Loader2', className: 'hdc-spin' }))
         )
@@ -812,6 +930,10 @@ function CardBody({ record, cardNo, version }) {
     const items = showDiff ? diff[key] : (fields[key] || []).map(s => ({ s, t: 'eq' }))
     return h(RecipientRow, { label, items, showRemoved, key })
   }
+  const fileItems = showDiff ? diff.files : (fields.attachments || []).map(f => ({ f, t: 'eq' }))
+  // On-disk checks describe the latest version only; older cards show their files as drafted.
+  const fileStates = {}
+  if (isCurrent) (fields.attachments || []).forEach((f, i) => (fileStates[fileKey(f)] = fileState(record, f, i)))
 
   return h(
     'section',
@@ -859,6 +981,7 @@ function CardBody({ record, cardNo, version }) {
                 clampOpen ? 'Show less' : 'Show full draft'
               )
             : null,
+          h(AttachmentList, { items: fileItems, states: fileStates, showRemoved }),
           error ? h('div', { className: 'hdc-inline-error', role: 'alert' }, error) : null,
           footer
         )
@@ -956,6 +1079,30 @@ const CSS = String.raw`
 .hdc-chip.hdc-ins { padding: 0 0.2em; }
 .hdc-chip.hdc-del { margin-right: 0; }
 
+/* Attachments: one quiet row of file chips under the body, like a mail client's footer. */
+.hdc-files { margin-top: 0.75rem; }
+.hdc-files-head { display: flex; align-items: center; gap: 0.35rem; margin-bottom: 0.375rem; font-size: var(--conversation-tool-font-size, 0.75rem); color: var(--hdc-muted); font-variant-numeric: tabular-nums; }
+.hdc-files-warn { color: var(--ui-red); }
+.hdc-files-list { display: flex; flex-wrap: wrap; gap: 0.375rem; }
+.hdc-file {
+  display: inline-flex; align-items: center; gap: 0.4rem; min-width: 0; max-width: 100%;
+  padding: 0.3rem 0.6rem 0.3rem 0.5rem; border: 0; border-radius: 0.625rem;
+  background: color-mix(in srgb, var(--ui-text-primary) 5%, transparent);
+  color: var(--ui-text-primary); font: inherit; font-size: var(--conversation-tool-font-size, 0.75rem); line-height: 1.25rem;
+  text-align: left; text-decoration: none; cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) { button.hdc-file:hover { background: color-mix(in srgb, var(--ui-text-primary) 9%, transparent); } }
+.hdc-file:focus-visible { outline: 2px solid color-mix(in srgb, var(--ui-accent) 70%, transparent); outline-offset: 1px; }
+.hdc-file-icon { color: var(--hdc-muted); }
+.hdc-file-name { display: inline-flex; min-width: 0; flex: 0 1 auto; white-space: nowrap; }
+.hdc-file-base { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.hdc-file-meta { flex: none; color: var(--hdc-muted); font-variant-numeric: tabular-nums; }
+.hdc-file-add { background: var(--hdc-hl); }
+.hdc-card[data-fresh] .hdc-file-add { animation: hdc-fade 380ms var(--hdc-ease-out) both; animation-delay: 220ms; }
+.hdc-file-del { cursor: default; color: var(--ui-diff-remove-foreground, var(--hdc-muted)); background: var(--ui-diff-remove-background, transparent); }
+.hdc-file-del .hdc-file-name { text-decoration: line-through; text-decoration-color: color-mix(in srgb, currentColor 55%, transparent); }
+.hdc-file[data-state] .hdc-file-icon, .hdc-file[data-state] .hdc-file-meta { color: var(--ui-red); }
+
 .hdc-foot { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.75rem; min-height: 1.75rem; }
 .hdc-actions { display: flex; align-items: center; gap: 0.25rem; margin-left: auto; }
 .hdc-status { display: flex; align-items: center; gap: 0.4rem; min-width: 0; font-size: var(--conversation-tool-font-size, 0.75rem); color: var(--hdc-muted); }
@@ -979,6 +1126,7 @@ const CSS = String.raw`
 
 /* Send morphs into a spinner in place: the label blurs out, the spinner blurs in. */
 .hdc-send { position: relative; }
+.hdc-send:disabled:not([data-busy]) { opacity: 0.45; cursor: not-allowed; }
 .hdc-send-label, .hdc-send-spinner { display: inline-flex; align-items: center; gap: 0.3rem; transition: opacity 160ms ease, filter 160ms ease; }
 .hdc-send-spinner { position: absolute; inset: 0; justify-content: center; opacity: 0; filter: blur(2px); }
 .hdc-send[data-busy] .hdc-send-label { opacity: 0; filter: blur(2px); }
@@ -1074,4 +1222,4 @@ export default {
 }
 
 // Exposed for the preview harness and tests; not part of the plugin contract.
-export const __test__ = { diffText, countChanges, diffList, tokenize, parseAddress, mailtoUrl, approvalPrompt }
+export const __test__ = { diffText, countChanges, diffList, diffFiles, fileName, fileState, sizeLabel, splitName, fileUrl, tokenize, parseAddress, mailtoUrl, approvalPrompt }

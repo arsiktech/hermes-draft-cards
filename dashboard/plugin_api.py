@@ -80,8 +80,9 @@ def get_draft(draft_id: str) -> dict:
 @router.post("/drafts/{draft_id}/edit")
 def edit_draft(draft_id: str, body: EditBody) -> dict:
     fields = {k: v for k, v in body.fields.items() if k in _EDITABLE}
-    record = _call(
-        _store.DraftStore().revise,
+    store = _store.DraftStore()
+    _call(
+        store.revise,
         draft_id,
         fields=fields,
         author="user",
@@ -90,7 +91,7 @@ def edit_draft(draft_id: str, body: EditBody) -> dict:
         note="Edited by you",
     )
     _notify(draft_id)
-    return record
+    return _call(store.get, draft_id)
 
 
 @router.post("/drafts/{draft_id}/approve")
@@ -102,6 +103,7 @@ def approve_draft(draft_id: str, body: ApproveBody) -> dict:
 
 @router.post("/drafts/{draft_id}/state")
 def set_state(draft_id: str, body: StateBody) -> dict:
-    record = _call(_store.DraftStore().set_status, draft_id, body.status, body.detail or "", by="user")
+    store = _store.DraftStore()
+    _call(store.set_status, draft_id, body.status, body.detail or "", by="user")
     _notify(draft_id)
-    return record
+    return _call(store.get, draft_id)
