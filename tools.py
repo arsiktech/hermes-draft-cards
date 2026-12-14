@@ -10,7 +10,6 @@ from .store import (
     MAIL_SIZE_WARNING,
     DraftError,
     DraftStore,
-    attachment_state,
     directive,
     human_size,
     mentions_attachment,
@@ -53,16 +52,11 @@ DRAFT_CARD = {
             "body": {"type": "string", "description": "The full message text in plain text, with blank lines between paragraphs. Required for a new draft."},
             "attachments": {
                 "type": "array",
-                "items": {
-                    "anyOf": [
-                        {"type": "string"},
-                        {"type": "object", "properties": {"path": {"type": "string"}, "name": {"type": "string"}}, "required": ["path"]},
-                    ]
-                },
+                "items": {"type": "string"},
                 "description": (
-                    "Files to send with it: absolute local paths, or {path, name} to show a different file name. "
-                    "Every file must exist now; the card shows each one and the user can open it. On a revision, "
-                    "omit to keep the current files, pass the full new list to change them, or [] to remove all."
+                    "Absolute local paths to existing files. The card shows the actual filenames. "
+                    "Limit: 20 files, 100 MiB combined. Omit to keep the current files, pass the full "
+                    "new list to change them, or [] to remove all. An identical revision is rejected."
                 ),
             },
             "change_note": {"type": "string", "description": "Revision only: a few words on what changed, e.g. 'shorter, warmer close'."},
@@ -193,7 +187,7 @@ def make_handlers(store_factory=DraftStore):
 
     def draft_card_read(args: dict, **_: Any) -> str:
         try:
-            record = store_factory().get((args.get("draft_id") or "").strip())
+            record = store_factory().get((args.get("draft_id") or "").strip(), deep=True)
             summary = _summary(record)
             summary["text"] = plain_text(record)
             summary["history"] = [
@@ -201,7 +195,7 @@ def make_handlers(store_factory=DraftStore):
             ]
             files = summary["fields"].get("attachments") or []
             if files:
-                states = [attachment_state(a, deep=True) for a in files]
+                states = record["attachment_states"]
                 summary["attachments"] = [
                     {"path": a["path"], "name": a["name"], "size": a.get("size"), "state": s} for a, s in zip(files, states)
                 ]

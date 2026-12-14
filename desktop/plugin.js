@@ -241,8 +241,20 @@ function diffList(before = [], after = []) {
   ]
 }
 
-// Files are the same file when their content is: a renamed path with the same bytes is unchanged.
-const fileKey = file => file?.sha256 || file?.path || ''
+// Equal bytes at different paths are separate attachments. A replacement is a change too.
+const fileKey = file => JSON.stringify([file.path, file.sha256])
+
+// A desktop can reload before its backend. Never display or approve a legacy alias.
+function fileName(file) {
+  const path = String(file.path || '')
+  const separator = /^[A-Za-z]:\\|^\\\\/.test(path) ? /[\\/]/ : '/'
+  return path.split(separator).pop().replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, '�')
+}
+
+function fileState(record, file, index) {
+  if (!fileName(file) || fileName(file) !== file.name) return 'changed'
+  return record.attachment_states?.[index] || 'unchecked'
+}
 
 function diffFiles(before = [], after = []) {
   const prev = new Set(before.map(fileKey))
@@ -320,7 +332,7 @@ function plainText(record, fields) {
   if (fields.subject) lines.push(`Subject: ${fields.subject}`)
   if (fields.to?.length) lines.push(`To: ${fields.to.join(', ')}`)
   if (fields.cc?.length) lines.push(`Cc: ${fields.cc.join(', ')}`)
-  if (fields.attachments?.length) lines.push(`Attachments: ${fields.attachments.map(a => a.name).join(', ')}`)
+  if (fields.attachments?.length) lines.push(`Attachments: ${fields.attachments.map(fileName).join(', ')}`)
   if (lines.length) lines.push('')
   lines.push(fields.body || '')
   return lines.join('\n')
@@ -419,10 +431,11 @@ function RecipientRow({ label, items, showRemoved }) {
   )
 }
 
-const STATE_TEXT = { missing: 'Missing', changed: 'Changed since drafted' }
+const STATE_TEXT = { missing: 'Missing', changed: 'Changed since drafted', unchecked: 'Not checked' }
 
 function Attachment({ file, t, state }) {
-  const [base, ext] = splitName(file.name)
+  const name = fileName(file)
+  const [base, ext] = splitName(name)
   const problem = STATE_TEXT[state]
   const open = async event => {
     const reveal = event.altKey
@@ -439,9 +452,9 @@ function Attachment({ file, t, state }) {
       className: cx('hdc-file', t === 'add' && 'hdc-file-add', t === 'del' && 'hdc-file-del', 'hdc-press'),
       'data-state': problem ? state : undefined,
       onClick: t === 'del' ? undefined : open,
-      title: t === 'del' ? `Removed: ${file.name}` : `${file.path}\nClick to open. Option-click to show in Finder.`
+      title: t === 'del' ? `Removed: ${name}` : `${file.path}\nClick to open. Option-click to show in Finder.`
     },
-    h(Icon, { name: problem ? 'AlertCircle' : fileIcon(file.name), className: 'hdc-file-icon' }),
+    h(Icon, { name: problem ? 'AlertCircle' : fileIcon(name), className: 'hdc-file-icon' }),
     h('span', { className: 'hdc-file-name' }, h('span', { className: 'hdc-file-base' }, base), ext),
     h('span', { className: 'hdc-file-meta' }, problem || sizeLabel(file.size))
   )
@@ -872,12 +885,13 @@ function CardBody({ record, cardNo, version }) {
   } else {
     const failed = status === 'failed'
     const discarded = status === 'discarded'
+    const filesBlocked = (fields.attachments || []).some((file, i) => fileState(record, file, i) !== 'ok')
     const menu = [
       { label: 'Copy text', icon: 'Copy', onSelect: copy },
       isEmail
         ? { label: fields.attachments?.length ? 'Open in Mail, without files' : 'Open in Mail', icon: 'ExternalLink', onSelect: openInMail }
         : null,
-      isEmail ? { label: 'Save to drafts', icon: 'Mail', onSelect: saveToDrafts, disabled: !!busy } : null,
+      isEmail ? { label: 'Save to drafts', icon: 'Mail', onSelect: saveToDrafts, disabled: !!busy || filesBlocked } : null,
       'sep',
       discarded
         ? { label: 'Restore draft', icon: 'CornerDownLeft', onSelect: () => setState('draft') }
@@ -890,7 +904,9 @@ function CardBody({ record, cardNo, version }) {
         ? h(StatusLine, { tone: 'danger', icon: 'AlertCircle' }, record.status_detail ? `Couldn’t send: ${record.status_detail}` : 'Couldn’t send')
         : discarded
           ? h(StatusLine, { tone: 'muted' }, 'Discarded')
-          : h(StatusLine, { tone: 'pending' }, 'Needs your approval'),
+          : filesBlocked
+            ? h(StatusLine, { tone: 'danger', icon: 'AlertCircle' }, 'Check attachments')
+            : h(StatusLine, { tone: 'pending' }, 'Needs your approval'),
       h(
         'div',
         { className: 'hdc-actions' },
@@ -898,7 +914,7 @@ function CardBody({ record, cardNo, version }) {
         h(ActionButton, { variant: 'ghost', onClick: () => setEditing(true), disabled: !!busy || discarded }, h(Icon, { name: 'Pencil' }), 'Edit'),
         h(
           ActionButton,
-          { className: 'hdc-send', onClick: send, disabled: !!busy || discarded, 'data-busy': busy === 'send' || undefined },
+          { className: 'hdc-send', onClick: send, disabled: !!busy || discarded || filesBlocked, 'data-busy': busy === 'send' || undefined },
           h('span', { className: 'hdc-send-label' }, failed ? 'Try again' : 'Send', h(Icon, { name: 'Send', size: 12 })),
           h('span', { className: 'hdc-send-spinner', 'aria-hidden': true }, h(Icon, { name: 'Loader2', className: 'hdc-spin' }))
         )
@@ -917,7 +933,7 @@ function CardBody({ record, cardNo, version }) {
   const fileItems = showDiff ? diff.files : (fields.attachments || []).map(f => ({ f, t: 'eq' }))
   // On-disk checks describe the latest version only; older cards show their files as drafted.
   const fileStates = {}
-  if (isCurrent) (fields.attachments || []).forEach((f, i) => (fileStates[fileKey(f)] = record.attachment_states?.[i]))
+  if (isCurrent) (fields.attachments || []).forEach((f, i) => (fileStates[fileKey(f)] = fileState(record, f, i)))
 
   return h(
     'section',
@@ -1110,6 +1126,7 @@ const CSS = String.raw`
 
 /* Send morphs into a spinner in place: the label blurs out, the spinner blurs in. */
 .hdc-send { position: relative; }
+.hdc-send:disabled:not([data-busy]) { opacity: 0.45; cursor: not-allowed; }
 .hdc-send-label, .hdc-send-spinner { display: inline-flex; align-items: center; gap: 0.3rem; transition: opacity 160ms ease, filter 160ms ease; }
 .hdc-send-spinner { position: absolute; inset: 0; justify-content: center; opacity: 0; filter: blur(2px); }
 .hdc-send[data-busy] .hdc-send-label { opacity: 0; filter: blur(2px); }
@@ -1205,4 +1222,4 @@ export default {
 }
 
 // Exposed for the preview harness and tests; not part of the plugin contract.
-export const __test__ = { diffText, countChanges, diffList, diffFiles, sizeLabel, splitName, fileUrl, tokenize, parseAddress, mailtoUrl, approvalPrompt }
+export const __test__ = { diffText, countChanges, diffList, diffFiles, fileName, fileState, sizeLabel, splitName, fileUrl, tokenize, parseAddress, mailtoUrl, approvalPrompt }

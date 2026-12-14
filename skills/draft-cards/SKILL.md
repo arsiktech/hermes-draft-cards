@@ -13,7 +13,7 @@ the words that changed; the user can edit inline; and nothing is sent until they
 ## Workflow
 
 1. **Draft.** Call `draft_card` with `kind`, `to`, optional `cc`/`bcc`, `subject` and the full
-   plain-text `body`.   Add `platform` (`Gmail`, `Slack`, `Telegram`, …) when you know where it
+   plain-text `body`. Add `platform` (`Gmail`, `Slack`, `Telegram`, …) when you know where it
    goes, and `from` when you know the sending account. Pass every file you will send in
    `attachments` (absolute paths); the card lists them so the user approves the files too.
    If the text says "attached" but you pass no files, the tool returns a warning: fix one or
@@ -39,8 +39,10 @@ the words that changed; the user can edit inline; and nothing is sent until they
       If you have no tool that can send, say so plainly.
    3. Call `draft_card_status` with `sent` and a short `detail` (`via Gmail`), or `failed`
       with the reason. The card updates in place.
-5. **Save instead of send.** "Save draft d_… to my drafts" means save it in the user's mail
-   drafts folder, then `draft_card_status` with `saved`. Never send in that case.
+5. **Save instead of send.** Read the latest version with `draft_card_read` first. If
+   `attachments_ready` is false, stop and ask for a revision. Otherwise save the exact text
+   and files to the user's mail drafts folder, then call `draft_card_status` with `saved`.
+   Never send in that case.
 
 ## Rules
 

@@ -36,6 +36,8 @@ MAX_RECIPIENTS = 50
 MAX_RECIPIENT_LEN = 320
 MAX_VERSIONS = 60
 MAX_ATTACHMENTS = 20
+MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024  # combined, checked before reading the next file
+_UNSAFE_PATH = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]")
 # Most mail providers refuse a message above about 25 MB once encoded; the card warns past this.
 MAIL_SIZE_WARNING = 25 * 1024 * 1024
 _ATTACH_WORDS = re.compile(r"(?i)\b(attach\w*|enclos\w*|adjunt\w*)|прилага\w*|приложен\w*|вложени\w*")
@@ -118,7 +120,7 @@ class DraftStore:
                 "card": r["card"],
                 "author": r["author"],
                 "note": r["note"],
-                "fields": json.loads(r["fields"]),
+                "fields": _stored_fields(r["fields"]),
                 "created_at": r["created_at"],
             }
             for r in rows
@@ -144,12 +146,12 @@ class DraftStore:
         }
 
     # ------------------------------------------------------------------ public API
-    def get(self, draft_id: str) -> dict:
-        """The draft, plus a quick on-disk check of the latest version's attachments."""
+    def get(self, draft_id: str, *, deep: bool = False) -> dict:
+        """Return the draft with display checks, or verify its files for delivery."""
         with closing(self._db()) as conn:
             record = self._record(conn, draft_id)
         latest = record["versions"][-1]["fields"] if record["versions"] else {}
-        record["attachment_states"] = [attachment_state(a) for a in latest.get("attachments") or []]
+        record["attachment_states"] = [attachment_state(a, deep=deep) for a in latest.get("attachments") or []]
         return record
 
     def create(self, *, kind: str, fields: dict, platform: str = "", session_id: str = "", note: str = "") -> dict:
@@ -234,10 +236,19 @@ class DraftStore:
                 raise DraftError("Only the latest version can be approved.", 409)
             if row["status"] not in ("draft", "failed", "approved"):
                 raise DraftError(f"This draft is already {row['status']}.", 409)
-            conn.execute(
-                "UPDATE drafts SET status = 'approved', approved_version = ?, status_detail = '', status_at = ?, updated_at = ? WHERE id = ?",
-                (int(version), now, now, draft_id),
+            for file in versions[-1]["fields"].get("attachments") or []:
+                state = attachment_state(file, deep=True)
+                if state != "ok":
+                    raise DraftError(f"Attachment {state}: {file['name']}. Restore the file or revise the draft.", 409)
+            # Hash outside the write transaction, then ensure the version is still current.
+            updated = conn.execute(
+                "UPDATE drafts SET status = 'approved', approved_version = ?, status_detail = '', status_at = ?, updated_at = ?"
+                " WHERE id = ? AND status IN ('draft', 'failed', 'approved')"
+                " AND (SELECT MAX(v) FROM versions WHERE draft_id = drafts.id) = ?",
+                (int(version), now, now, draft_id, int(version)),
             )
+            if updated.rowcount != 1:
+                raise DraftError("Draft changed during approval. Review the latest version.", 409)
             return self._record(conn, draft_id)
 
     def set_status(self, draft_id: str, status: str, detail: str = "", *, by: str = "agent") -> dict:
@@ -252,8 +263,8 @@ class DraftStore:
                 raise DraftError(f"This draft is already {current}.", 409)
             approved = row["approved_version"]
             if status == "approved":
-                approved = self._versions(conn, draft_id)[-1]["v"]
-            elif status in ("draft", "discarded"):
+                return self.approve(draft_id, self._versions(conn, draft_id)[-1]["v"])
+            if status in ("draft", "discarded"):
                 approved = None
             conn.execute(
                 "UPDATE drafts SET status = ?, status_detail = ?, status_at = ?, updated_at = ?, approved_version = ? WHERE id = ?",
@@ -342,73 +353,78 @@ def _sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-def _attachment(item: Any) -> dict:
-    """Record a local file as it is now: where it is, what to call it, its size and content hash."""
-    if isinstance(item, dict):
-        raw_path, name = item.get("path"), item.get("name")
-    else:
-        raw_path, name = item, None
-    path = os.path.expanduser(str(raw_path or "").strip())
-    if not path:
-        raise DraftError("Each attachment needs a file path.")
+def _attachment_path(item: Any) -> str:
+    if not isinstance(item, str) or not item:
+        raise DraftError("Each attachment must be a file path, not a display name or object.")
+    path = os.path.expanduser(item)
+    if _UNSAFE_PATH.search(path):
+        raise DraftError("Attachment paths cannot contain control characters.")
     if not os.path.isabs(path):
         raise DraftError(f"Attachment paths must be absolute: {path}")
+    return path
+
+
+def _attachment(path: str, remaining: int) -> dict:
+    """Snapshot a regular file. Only its actual filename can be approved."""
+    if os.path.isdir(path):
+        raise DraftError(f"Attachment is a folder, not a file: {path}")
     if not os.path.isfile(path):
         raise DraftError(f"Attachment not found: {path}")
-    stat = os.stat(path)
+    try:
+        stat = os.stat(path)
+        if stat.st_size > remaining:
+            raise DraftError("Attachments are too large. The combined limit is 100 MiB.")
+        digest = _sha256(path)
+    except OSError as exc:
+        raise DraftError(f"Cannot read attachment: {path}") from exc
     return {
-        "path": path,
-        "name": _clip(name or os.path.basename(path), "subject").strip() or os.path.basename(path),
-        "size": stat.st_size,
-        "mtime": stat.st_mtime,
-        "sha256": _sha256(path),
+        "path": path, "name": os.path.basename(path), "size": stat.st_size,
+        "mtime": stat.st_mtime, "sha256": digest,
     }
 
 
+def _stored_fields(raw: str) -> dict:
+    fields = json.loads(raw)
+    for att in fields.get("attachments") or []:
+        name = os.path.basename(_attachment_path(att["path"]))
+        if att.get("name") != name:
+            # A pre-release alias was not approval of the real name. Require a new revision.
+            att.update(name=name, sha256="")
+    return fields
+
+
 def normalize_attachments(value: Any, check_files: bool = True) -> list[dict]:
-    """Accept paths or {path, name} dicts. With check_files, every file must exist now."""
+    """Snapshot new paths, or keep the previous version's metadata for text-only edits."""
     if value is None:
         return []
+    if not check_files:
+        return value  # only reached with the stored fields, never a new attachment list
     items = value if isinstance(value, (list, tuple)) else [value]
     if len(items) > MAX_ATTACHMENTS:
         raise DraftError(f"A draft carries at most {MAX_ATTACHMENTS} attachments.")
     out: list[dict] = []
-    seen: set[str] = set()
-    for item in items:
-        if check_files:
-            att = _attachment(item)
-        elif isinstance(item, dict) and item.get("path"):
-            att = {k: item.get(k) for k in ("path", "name", "size", "mtime", "sha256")}
-        else:
-            continue
-        if att["path"] in seen:
-            continue
-        seen.add(att["path"])
+    remaining = MAX_ATTACHMENT_BYTES
+    for path in dict.fromkeys(_attachment_path(item) for item in items):
+        att = _attachment(path, remaining)
+        remaining -= att["size"]
         out.append(att)
     return out
 
 
 def attachment_state(att: dict, deep: bool = False) -> str:
-    """'ok', 'changed' (the file differs from what was drafted) or 'missing'.
-
-    The quick check compares size and modification time; ``deep`` also compares
-    the content hash, so a file that was only touched still counts as ok.
-    """
-    path = att.get("path") or ""
+    """Only a display check can skip hashing, and only with matching metadata."""
+    path = att["path"]
     try:
+        if not os.path.isfile(path):
+            return "missing"
         stat = os.stat(path)
+        if not att.get("sha256") or stat.st_size != att["size"] or stat.st_size > MAX_ATTACHMENT_BYTES:
+            return "changed"
+        if not deep and stat.st_mtime == att["mtime"]:
+            return "ok"
+        return "ok" if _sha256(path) == att["sha256"] else "changed"
     except OSError:
         return "missing"
-    if not os.path.isfile(path):
-        return "missing"
-    if stat.st_size == att.get("size") and stat.st_mtime == att.get("mtime"):
-        return "ok"
-    if deep and stat.st_size == att.get("size"):
-        try:
-            return "ok" if _sha256(path) == att.get("sha256") else "changed"
-        except OSError:
-            return "missing"
-    return "changed"
 
 
 def mentions_attachment(body: str) -> bool:

@@ -79,11 +79,13 @@ plain-text version of the draft, and the agent shows that instead.
 - **No credentials.** The plugin reads no tokens, keys or mail accounts.
 - **Local storage.** Drafts (recipients, subject, body, versions) are stored in this
   profile's `plugin-data/draft-cards/drafts.db`. The 500 most recent drafts are kept.
-- **Attachments are read, never copied or uploaded.** When the agent attaches a file, the
-  plugin reads that file once to record its size and SHA-256 hash, and checks it again
-  before sending so a file that changed after you saw the card is caught. It stores only
-  the path, name, size, time and hash, never the file's contents. The card can ask your
-  system to open a file or show it in Finder, and only when you click it.
+- **Attachments stay local until you ask the agent to send or save.** The plugin accepts
+  up to 20 local file paths (100 MiB combined) and shows the actual filenames, not aliases.
+  It stores each path, filename, size, modification time and SHA-256 hash, never the contents.
+  The card checks file metadata and compares hashes if the timestamp changes. Approval and
+  `draft_card_read` check the contents even when timestamps match. A missing or changed file
+  blocks approval. Only a click asks the system to open or reveal a file. The agent's mail
+  tool, not this plugin, handles the actual upload.
 - **No shell commands, no background processes, no telemetry.**
 - The desktop half adds one stylesheet for the card and is removed cleanly when you disable
   the plugin.
@@ -92,6 +94,7 @@ plain-text version of the draft, and the agent shows that instead.
 
 ```bash
 python -m pytest -c tests/pytest.ini     # store, tools and backend routes
+node --experimental-vm-modules --test tests/*.test.mjs  # desktop behavior
 hermes plugins validate .                # the catalog's admission checks
 ```
 
