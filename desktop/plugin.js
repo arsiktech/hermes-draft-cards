@@ -34,7 +34,8 @@ const routeMessage = 'Focus this draft’s chat on its gateway to load the card.
 
 function routeForChat(sessionId, owner, storedId, runtimeId, connectionId) {
   if (!sessionId || (sessionId !== storedId && sessionId !== runtimeId)) return null
-  if (!owner?.connectionId || owner.connectionId !== connectionId || !/^[a-z0-9][a-z0-9_-]*$/i.test(owner.profile ?? '')) return null
+  if (!owner?.connectionId || owner.connectionId !== connectionId) return null
+  if (typeof owner.profile !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(owner.profile)) return null
   return { sessionId, connectionId, profile: owner.profile }
 }
 
@@ -48,8 +49,7 @@ function routeStillCurrent(route) {
 async function rest(path, opts, route) {
   if (!CTX) throw new Error('Draft Cards is not loaded')
   if (!routeStillCurrent(route)) throw new Error(routeMessage)
-  // The REST bridge honors an explicit profile query on the current gateway.
-  // It cannot select a different gateway, so never infer one from a profile name.
+  // Only request an explicit profile on the current gateway. Never guess a gateway from a profile name.
   return CTX.rest(route ? `${path}?profile=${encodeURIComponent(route.profile)}` : path, opts)
 }
 
@@ -470,9 +470,9 @@ function splitList(text) {
     .filter(Boolean)
 }
 
-function Editor({ record, fields, onCancel, onSave, saving, error }) {
+function Editor({ record, fields, onCancel, onSave, saving, error, editBuffer, editKey }) {
   const isEmail = record.kind === 'email'
-  const [draft, setDraft] = useState(() => ({
+  const [draft, setDraft] = useState(() => editBuffer?.current?.key === editKey ? editBuffer.current.draft : ({
     subject: fields.subject || '',
     to: (fields.to || []).join(', '),
     cc: (fields.cc || []).join(', '),
@@ -487,7 +487,11 @@ function Editor({ record, fields, onCancel, onSave, saving, error }) {
       el.setSelectionRange(el.value.length, el.value.length)
     }
   }, [])
-  const set = key => event => setDraft(current => ({ ...current, [key]: event.target.value }))
+  const set = key => event => {
+    const next = { ...draft, [key]: event.target.value }
+    if (editBuffer) editBuffer.current = { key: editKey, draft: next }
+    setDraft(next)
+  }
   const save = () =>
     onSave({
       subject: draft.subject,
@@ -580,12 +584,14 @@ function ScopedDraftCard(props) {
   const storedId = sdk.useValue(state.focusedStoredSessionId)
   const runtimeId = sdk.useValue(state.focusedSessionId)
   const connectionId = sdk.useValue(state.connectionId)
+  // Keep the edit only in this directive while another split pane has focus.
+  const editBuffer = useRef(null)
   const route = routeForChat(props.sessionId, owner, storedId, runtimeId, connectionId)
   if (!route) return h(Notice, { icon: 'AlertCircle' }, routeMessage)
-  return h(DraftCard, { ...props, route })
+  return h(DraftCard, { ...props, route, editBuffer })
 }
 
-function DraftCard({ attrs, streaming, route, legacy = false }) {
+function DraftCard({ attrs, streaming, route, editBuffer, legacy = false }) {
   const id = String(attrs?.id || '')
   const cardNo = Number.parseInt(String(attrs?.v || '1'), 10)
   const valid = ID_RE.test(id) && Number.isInteger(cardNo) && cardNo > 0 && cardNo < 1000
@@ -605,10 +611,12 @@ function DraftCard({ attrs, streaming, route, legacy = false }) {
   const record = query.data
   const mine = record.versions.filter(v => v.card === cardNo)
   if (!mine.length) return h(Notice, { icon: 'AlertCircle' }, 'This version of the draft no longer exists.')
-  return h(CardBody, { record, cardNo, version: mine[mine.length - 1], streaming, route })
+  const version = mine[mine.length - 1]
+  const editKey = JSON.stringify([route?.connectionId, route?.profile, route?.sessionId, id, cardNo, version.v])
+  return h(CardBody, { key: editKey, record, cardNo, version, streaming, route, editKey, editBuffer })
 }
 
-function CardBody({ record, cardNo, version, route }) {
+function CardBody({ record, cardNo, version, route, editKey, editBuffer }) {
   const latest = record.versions[record.versions.length - 1]
   const isCurrent = version.v === latest.v
   const superseded = record.latest_card > cardNo && !isCurrent
@@ -621,7 +629,11 @@ function CardBody({ record, cardNo, version, route }) {
   const [showRemoved, setShowRemoved] = useState(false)
   const [expanded, setExpanded] = useState(false) // superseded/discarded peek
   const [clampOpen, setClampOpen] = useState(false)
-  const [editing, setEditing] = useState(false)
+  const [editing, setEditing] = useState(() => isCurrent && editBuffer?.current?.key === editKey)
+  const endEdit = () => {
+    if (editBuffer?.current?.key === editKey) editBuffer.current = null
+    setEditing(false)
+  }
   const [busy, setBusy] = useState(null) // 'send' | 'edit' | 'state'
   const [error, setError] = useState(null)
 
@@ -690,6 +702,10 @@ function CardBody({ record, cardNo, version, route }) {
     run('send', async () => {
       haptic('submit')
       const next = publish(await rest(`/drafts/${record.id}/approve`, { method: 'POST', body: { version: version.v } }, route), route)
+      if (!routeStillCurrent(route)) {
+        host.notify({ kind: 'error', message: 'Approval recorded, but not submitted to Hermes. Return to the draft to retry.' })
+        return
+      }
       await tellAgent(approvalPrompt(next, version))
     })
 
@@ -709,7 +725,7 @@ function CardBody({ record, cardNo, version, route }) {
         }, route),
         route
       )
-      if (next) setEditing(false)
+      if (next) endEdit()
     })
 
   // ── collapsed rows: superseded and discarded ──────────────────────────────
@@ -778,7 +794,7 @@ function CardBody({ record, cardNo, version, route }) {
       h(
         StatusLine,
         { tone: 'accent', icon: 'Loader2', spin: true },
-        waitedTooLong ? 'Approved. Hermes hasn’t confirmed sending yet' : 'Approved. Hermes is sending it'
+        waitedTooLong ? 'Approved. Sending not confirmed' : 'Approved. Waiting for send confirmation'
       ),
       h(
         'div',
@@ -852,10 +868,12 @@ function CardBody({ record, cardNo, version, route }) {
       ? h(Editor, {
           record,
           fields,
+          editKey,
+          editBuffer,
           saving: busy === 'edit',
           error,
           onCancel: () => {
-            setEditing(false)
+            endEdit()
             setError(null)
           },
           onSave: saveEdits
@@ -1095,7 +1113,10 @@ export default {
       area: TRANSCRIPT_DIRECTIVE_AREA,
       data: {
         name: 'draft-card',
-        render: props => scoped ? h(ScopedDraftCard, props) : h(DraftCard, { ...props, legacy: true })
+        // Some older SDKs expose the owner atoms but omit the directive session ID.
+        render: props => scoped && props.sessionId !== undefined
+          ? h(ScopedDraftCard, props)
+          : h(DraftCard, { ...props, legacy: true })
       }
     })
   }

@@ -11,7 +11,7 @@ const directive = { attrs: { id: draftId, v: '1' }, sessionId, streaming: false 
 const version = { v: 1, card: 1, created_at: 0, fields: { body: 'Synthetic draft', to: [], cc: [], bcc: [], subject: 'Test' } }
 const record = { id: draftId, session_id: sessionId, kind: 'email', status: 'draft', versions: [version] }
 
-async function fixture({ legacy = false } = {}) {
+async function fixture({ legacy = false, ambient = legacy } = {}) {
   const current = { owner: { profile: 'company', connectionId: 'local' }, stored: sessionId, runtime: 'runtime-1', connection: 'local' }
   const requests = [], queries = [], notifications = [], submissions = [], cached = [], invalidated = []
   const atom = key => ({ get: () => current[key] })
@@ -23,9 +23,16 @@ async function fixture({ legacy = false } = {}) {
     queryClient: { setQueryData: key => cached.push(key), invalidateQueries: options => invalidated.push(options.queryKey) },
     TRANSCRIPT_DIRECTIVE_AREA: 'transcript.directives',
   }
+  const stateSlots = []
+  let slot = 0
   const react = {
     createElement: (type, props, ...children) => ({ type, props: { ...props, ...(children.length ? { children } : {}) } }),
-    useCallback: fn => fn, useEffect() {}, useMemo: fn => fn(), useRef: value => ({ current: value }), useState: value => [value, () => {}],
+    useCallback: fn => fn, useEffect() {}, useMemo: fn => fn(), useRef: value => ({ current: value }),
+    useState(value) {
+      const i = slot++
+      if (!(i in stateSlots)) stateSlots[i] = typeof value === 'function' ? value() : value
+      return [stateSlots[i], next => { stateSlots[i] = typeof next === 'function' ? next(stateSlots[i]) : next }]
+    },
   }
   const context = vm.createContext({ document: { createElement: () => ({ setAttribute() {} }), head: { appendChild() {} } } })
   const dependency = values => new vm.SyntheticModule(Object.keys(values), function () {
@@ -43,12 +50,15 @@ async function fixture({ legacy = false } = {}) {
     rest: async (path, options) => {
       requests.push({ path, options })
       // Default is the active REST profile. Company is available only when scoped.
-      if (!legacy && !path.includes('?profile=')) throw new Error('404: no draft in default')
+      if (!ambient && !path.includes('?profile=')) throw new Error('404: no draft in default')
       duringRequest()
       return record
     }
   })
-  const mount = node => typeof node?.type === 'function' ? node.type(node.props) : node
+  const mount = node => {
+    slot = 0
+    return typeof node?.type === 'function' ? node.type(node.props) : node
+  }
   const card = (props = directive) => {
     let node = render(props)
     for (let i = 0; i < 4 && !queries.length && typeof node?.type === 'function'; i++) node = mount(node)
@@ -63,6 +73,7 @@ async function fixture({ legacy = false } = {}) {
     }
   }
   return { current, requests, queries, cached, invalidated, submissions, notifications, card, mount, action, event,
+    remount: node => { stateSlots.length = 0; return mount(node) },
     duringRequest: callback => { duringRequest = callback } }
 }
 
@@ -102,7 +113,64 @@ test('preserves the legacy SDK single-profile lookup', async () => {
   assert.equal(f.requests[0].path, `/drafts/${draftId}`)
 })
 
-test('approval uses the same profile as the display and stops if the owner changes during the request', async () => {
+test('SDK with owner atoms but no directive session ID keeps the legacy lookup', async () => {
+  const f = await fixture({ ambient: true })
+  f.card({ attrs: directive.attrs, streaming: false })
+  await f.queries[0].queryFn()
+  assert.equal(f.requests[0].path, `/drafts/${draftId}`)
+  assert.deepEqual(Array.from(f.queries[0].queryKey.slice(-2)), [null, null])
+})
+
+test('a present but unresolved session or invalid profile never falls back to ambient', async () => {
+  for (const [id, profile] of [[null, 'work'], ['', 'work'], [sessionId, 'Work'], [sessionId, 'x'.repeat(65)]]) {
+    const f = await fixture()
+    f.current.owner.profile = profile
+    f.card({ ...directive, sessionId: id })
+    assert.equal(f.queries.some(q => q.enabled), false)
+  }
+})
+
+function component(node, name) {
+  if (node?.type?.name === name) return node.props
+  for (const child of (node?.props?.children || []).flat(Infinity)) {
+    const found = component(child, name)
+    if (found) return found
+  }
+}
+
+test('edit and discard post to the same owner as the initial read', async () => {
+  const f = await fixture()
+  const card = f.card()
+  const body = f.mount(card)
+  const discard = component(body, 'MoreMenu').items.find(item => item.label === 'Discard draft')
+  f.action(body, 'Edit')()
+  await component(f.mount(card), 'Editor').onSave({ body: 'Edited' })
+  await discard.onSelect()
+  assert.deepEqual(f.requests.map(r => r.path), [
+    `/drafts/${draftId}/edit?profile=company`, `/drafts/${draftId}/state?profile=company`
+  ])
+  assert.equal(f.requests[0].options.body.fields.body, 'Edited')
+  assert.equal(f.requests[1].options.body.status, 'discarded')
+  assert.equal(f.submissions.length, 0)
+})
+
+test('an inline edit survives remount only for the same owner and version', async () => {
+  const f = await fixture()
+  const card = f.card()
+  f.action(f.mount(card), 'Edit')()
+  const editor = component(f.mount(card), 'Editor')
+  const edited = { body: 'Not submitted', subject: '', to: '', cc: '', bcc: '' }
+  editor.editBuffer.current = { key: editor.editKey, draft: edited }
+  const same = component(f.remount(card), 'Editor')
+  assert.ok(same)
+  const other = { ...card, props: { ...card.props, editKey: 'different profile or version' } }
+  assert.equal(component(f.remount(other), 'Editor'), undefined)
+  same.onCancel()
+  assert.equal(component(f.remount(card), 'Editor'), undefined)
+  assert.equal(f.requests.length, 0)
+})
+
+test('approval stays with its original profile and does not submit after a gateway switch', async () => {
   const f = await fixture()
   const send = f.action(f.mount(f.card()), 'Send')
   assert.equal(typeof send, 'function')
@@ -111,5 +179,6 @@ test('approval uses the same profile as the display and stops if the owner chang
   assert.equal(f.requests[0].path, `/drafts/${draftId}/approve?profile=company`)
   assert.equal(f.requests[0].options.method, 'POST')
   assert.equal(f.submissions.length, 0)
+  assert.match(f.notifications[0].message, /not submitted/i)
   assert.equal(JSON.stringify(f.cached[0]), JSON.stringify(f.queries[0].queryKey))
 })
